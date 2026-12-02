@@ -226,6 +226,10 @@
 # here. Changes while the game runs take effect at once.
 # window_size = 1920x1080
 # fullscreen = 0
+# Windows: 1, the default, keeps the title bar's style on the fullscreen window, with no frame shown; 0 is the plain
+# borderless window of older versions. With 0, AMD's driver can run the GPU at half its clock while the game covers the
+# whole screen in front. Read at the first switch to fullscreen.
+# fullscreen_framed = 1
 # 1, the default: the game keeps running while you are in another window; the keyboard stays quiet until the window is
 # in front again. 0: it pauses when its window loses focus, as it does on the Switch when Home is pressed; a load
 # interrupted that way can stop for good. Read at each focus change.
