@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <dwmapi.h>
 #include <imm.h>
 
 #include "cfg.h"
@@ -55,7 +56,39 @@ int gfx_window_vk_presentable(VkInstance inst, VkPhysicalDevice pd, uint32_t fam
 
 static WINDOWPLACEMENT g_saved_place = {sizeof g_saved_place};   // the window behind fullscreen (window thread)
 
-static int is_fullscreen(HWND h) { return !(GetWindowLongW(h, GWL_STYLE) & WS_OVERLAPPEDWINDOW); }
+// Fullscreen is a window the size of its monitor whose frame has no area. Two styles give it (toggle_fullscreen):
+// - framed, the default: the window keeps the caption's style bits (FS_FRAMED_BITS) and the window procedure answers
+//   WM_NCCALCSIZE with the whole window as the client area. AMD's Windows driver held an RX 9070 XT at about half its
+//   clock (1,600-1,800 MHz against 3,100-3,280) while a focused window without the caption's style covered the whole
+//   monitor: 98 fps instead of 133 at 4K, the same frames, back at full speed as soon as another window had the focus
+//   (issue #756). A window that keeps the caption's style shows the same picture, flipped the same way, and the clock
+//   stays up there.
+// - plain, TOTK_FULLSCREEN_FRAMED=0: a WS_POPUP window without any of the frame's style bits, as before.
+// The window keeps WND_STYLE's sizing frame while it is a window and neither fullscreen window has it, so that bit tells
+// the two apart. The framed window also drops the sizing frame, the maximize box and WS_MAXIMIZE: the Windows key's snap
+// shortcuts have nothing to resize, and Windows does not place it as a maximized window, whose frame lies off the
+// monitor's edges.
+#define FS_FRAMED_BITS (WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX)
+
+static int is_fullscreen(HWND h) { return !(GetWindowLongW(h, GWL_STYLE) & WS_THICKFRAME); }
+
+// The framed fullscreen window now (minimized or not)
+static int is_framed_fullscreen(HWND h) {
+    LONG style = GetWindowLongW(h, GWL_STYLE);
+    return !(style & WS_THICKFRAME) && (style & WS_CAPTION) == WS_CAPTION;
+}
+
+// TOTK_FULLSCREEN_FRAMED, read once by the window thread and logged once
+static int fullscreen_framed(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        mode = rt_knob("FULLSCREEN_FRAMED", "1") != 0;
+        rt_log(mode ? "gfx: fullscreen is the framed window, with the caption's style and no frame area "
+                      "(TOTK_FULLSCREEN_FRAMED=0: the plain one)"
+                    : "gfx: TOTK_FULLSCREEN_FRAMED=0: fullscreen is the plain borderless window");
+    }
+    return mode;
+}
 
 #define cfg_fullscreen gfx_cfg_fullscreen
 #define cfg_window_size gfx_cfg_window_size
@@ -82,20 +115,36 @@ static void keep_awake(int on) {
     SetThreadExecutionState(on ? ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED : ES_CONTINUOUS);
 }
 
-// F11: borderless window over the whole monitor, and back to the saved window. The swapchain follows through WM_SIZE.
-// Not Alt+Enter: Enter is the Plus button (input_win.c). A background window (test runs) keeps its place behind the
-// user's windows and takes no focus.
+// The framed fullscreen window as the desktop draws it when it composes the screen (another window over it, Alt+Tab):
+// on Windows 11 square corners and no border line, as the plain window has; Windows' own look again when it is a
+// window. Windows 10 knows neither attribute and refuses both, which changes nothing.
+static void framed_look(HWND h, int fullscreen) {
+    DWORD corner = fullscreen ? 1 : 0;                   // DWMWCP_DONOTROUND : DWMWCP_DEFAULT
+    COLORREF edge = fullscreen ? 0xFFFFFFFE : 0xFFFFFFFF;   // DWMWA_COLOR_NONE : DWMWA_COLOR_DEFAULT
+    DwmSetWindowAttribute(h, 33, &corner, sizeof corner);   // DWMWA_WINDOW_CORNER_PREFERENCE
+    DwmSetWindowAttribute(h, 34, &edge, sizeof edge);       // DWMWA_BORDER_COLOR
+}
+
+// F11: borderless window over the whole monitor (framed or plain, see FS_FRAMED_BITS), and back to the saved window.
+// The swapchain follows through WM_SIZE. Not Alt+Enter: Enter is the Plus button (input_win.c). A background window
+// (test runs) keeps its place behind the user's windows and takes no focus.
 static void toggle_fullscreen(HWND h) {
     LONG style = GetWindowLongW(h, GWL_STYLE);
-    if (style & WS_OVERLAPPEDWINDOW) {
+    if (!is_fullscreen(h)) {
         MONITORINFO mi = {sizeof mi};
         if (!GetWindowPlacement(h, &g_saved_place) || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY), &mi))
             return;
-        SetWindowLongW(h, GWL_STYLE, (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+        int framed = fullscreen_framed();
+        // The style goes first: the frame change of the move below asks WM_NCCALCSIZE of the fullscreen window already
+        SetWindowLongW(h, GWL_STYLE, framed ? (style & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | FS_FRAMED_BITS
+                                            : (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
         SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
                      mi.rcMonitor.bottom - mi.rcMonitor.top,
                      SWP_NOOWNERZORDER | SWP_FRAMECHANGED | (g_background ? SWP_NOZORDER | SWP_NOACTIVATE : 0));
+        if (framed) framed_look(h, 1);
     } else {
+        if (is_framed_fullscreen(h)) framed_look(h, 0);
+        // WND_STYLE gives the window the frame's bits back; the saved placement maximizes it again if it was
         SetWindowLongW(h, GWL_STYLE, (style & ~WS_POPUP) | WND_STYLE);
         if (g_background) g_saved_place.showCmd = SW_SHOWNOACTIVATE;
         SetWindowPlacement(h, &g_saved_place);
@@ -272,6 +321,22 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     }
+    case WM_NCCALCSIZE:   // the framed fullscreen window: the whole window is the client area (FS_FRAMED_BITS)
+        // A minimized window keeps Windows' answer, an empty client area as the plain window gets: ours would hand the
+        // swapchain the minimized window's small rectangle to be made for
+        if (is_framed_fullscreen(h) && !IsIconic(h)) return 0;
+        break;
+    case WM_SYSCOMMAND:
+        // WS_SYSMENU gives the framed fullscreen window a window menu, which the plain one never had. The commands that
+        // would open it (Alt+Space: its menu loop stalls the game) or change the window's place or size are dropped
+        // while it is fullscreen; Restore only when the game is minimized, where it brings the game back. Minimize and
+        // Close go through.
+        if (is_framed_fullscreen(h)) {
+            WPARAM c = w & 0xFFF0;
+            if (c == SC_KEYMENU || c == SC_MOVE || c == SC_SIZE || c == SC_MAXIMIZE || (c == SC_RESTORE && !IsIconic(h)))
+                return 0;
+        }
+        break;
     case WM_CLOSE:
         gfx_window_closed();
     case WM_ERASEBKGND:
