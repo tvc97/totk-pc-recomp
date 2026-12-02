@@ -1,0 +1,43 @@
+name: Windows runtime compile
+
+# Compiles the runtime sources that build without game-derived headers with MSYS2 UCRT64 Clang, the toolchain of
+# docs/building.md, and runs the settings check. No game files: this proves the code builds, not that the game runs.
+# A playable totk.exe needs the game's lifted code (recomp/gen.py), which only a player's machine has.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  compile:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-vulkan-headers
+            mingw-w64-ucrt-x86_64-vulkan-memory-allocator
+      - name: Compile the window back end and the settings table
+        # RT_FLAGS of tools/build_game.py for a Windows x86-64-v3 build
+        run: |
+          clang --version
+          mkdir -p ci-obj
+          for f in runtime/gfx_window_win.c runtime/cfg.c; do
+            echo "== $f"
+            clang -O2 -g -Wall -fno-strict-aliasing -march=x86-64-v3 -DRT_CPU_LEVEL=3 -D_WIN32_WINNT=0x0A00 \
+                  -I runtime -I /ucrt64/include/vma -c "$f" -o "ci-obj/$(basename "$f" .c).o"
+          done
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Settings documentation check
+        shell: pwsh
+        run: python tests/settings_doc_check.py
